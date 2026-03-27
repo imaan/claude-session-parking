@@ -1,0 +1,109 @@
+#!/bin/bash
+# park-session: CLI safety net for parking Claude sessions to Todoist
+# Usage:
+#   park-session                              # Interactive picker
+#   park-session <session-id> "title"         # Direct
+#   park-session <session-id> "title" [td flags like --project "Work" --due "tomorrow"]
+
+set -euo pipefail
+
+SESSION_DIR="$HOME/.claude/sessions"
+
+# URL-encode a string
+urlencode() {
+    python3 -c "import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "$1"
+}
+
+# List recent sessions
+list_sessions() {
+    echo "Recent Claude sessions:"
+    echo "---"
+    local i=0
+    for f in $(ls -t "$SESSION_DIR"/*.json 2>/dev/null | head -10); do
+        i=$((i + 1))
+        local pid=$(basename "$f" .json)
+        local sid=$(python3 -c "import json; d=json.load(open('$f')); print(d.get('sessionId','?'))")
+        local cwd=$(python3 -c "import json; d=json.load(open('$f')); print(d.get('cwd','?'))")
+        local started=$(python3 -c "import json,datetime; d=json.load(open('$f')); print(datetime.datetime.fromtimestamp(d.get('startedAt',0)/1000).strftime('%Y-%m-%d %H:%M'))")
+        local name=$(python3 -c "import json; d=json.load(open('$f')); print(d.get('name','(unnamed)'))")
+        echo "  [$i] $name  |  $cwd  |  $started"
+        echo "      Session: $sid"
+    done
+    echo "---"
+}
+
+# Interactive mode
+if [ $# -eq 0 ]; then
+    list_sessions
+    echo ""
+    read -p "Select session number (or 'q' to quit): " choice
+    [ "$choice" = "q" ] && exit 0
+
+    FILE=$(ls -t "$SESSION_DIR"/*.json 2>/dev/null | sed -n "${choice}p")
+    if [ -z "$FILE" ]; then
+        echo "Invalid selection."
+        exit 1
+    fi
+
+    SESSION_ID=$(python3 -c "import json; d=json.load(open('$FILE')); print(d['sessionId'])")
+    CWD=$(python3 -c "import json; d=json.load(open('$FILE')); print(d['cwd'])")
+
+    read -p "Task title: " TITLE
+    read -p "Todoist project (leave blank for Inbox): " PROJECT
+    read -p "Context notes (optional): " NOTES
+    TD_EXTRA_ARGS=""
+else
+    SESSION_ID="$1"
+    TITLE="${2:-Parked Claude session}"
+    CWD=$(python3 -c "
+import json, glob, sys
+for f in sorted(glob.glob('$SESSION_DIR/*.json'), key=lambda x: -__import__('os').path.getmtime(x)):
+    d = json.load(open(f))
+    if d.get('sessionId') == sys.argv[1]:
+        print(d['cwd'])
+        break
+" "$SESSION_ID")
+    PROJECT=""
+    NOTES=""
+    # Collect remaining args as td flags
+    shift 2 2>/dev/null || true
+    TD_EXTRA_ARGS="$*"
+fi
+
+if [ -z "$CWD" ]; then
+    echo "Error: Could not find cwd for session $SESSION_ID"
+    exit 1
+fi
+
+RESUME_CMD="cmux new-workspace --cwd $CWD --command \"claude -r $SESSION_ID --fork-session\""
+
+# Build description
+DESC="Repo: $CWD
+Session: $SESSION_ID"
+
+if [ -n "$NOTES" ]; then
+    DESC="$DESC
+
+$NOTES"
+fi
+
+DESC="$DESC
+
+Resume: \`$RESUME_CMD\`"
+
+# Build td command
+TD_CMD="td task add \"$TITLE\" --labels \"claude-session\""
+if [ -n "$PROJECT" ]; then
+    TD_CMD="$TD_CMD --project \"$PROJECT\""
+fi
+if [ -n "$TD_EXTRA_ARGS" ]; then
+    TD_CMD="$TD_CMD $TD_EXTRA_ARGS"
+fi
+TD_CMD="$TD_CMD --json --stdin"
+
+# Create the task
+echo "$DESC" | eval $TD_CMD
+
+echo ""
+echo "Session parked to Todoist: $TITLE"
+echo "Resume: $RESUME_CMD"
